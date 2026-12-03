@@ -21,7 +21,7 @@ const fs = require('fs');
 const path = require('path');
 
 // Đổi chuỗi này mỗi lần sửa code: /status trả nó về để biết Koyeb đã chạy bản mới chưa.
-const BUILD = 'ngan-keo-2';
+const BUILD = 'ngan-keo-3';
 
 // discord.js 14.11 (ghim vì lỗi IPv6) ra đời trước "tên hiển thị" của Discord nên bỏ qua
 // trường global_name. Không có nó, người chưa đặt biệt danh trong server bị webhook gửi
@@ -105,12 +105,19 @@ async function fileOf(st) {
 const findSticker = name => gifs[name] || gifsNormalized[name.toLowerCase().replace(/[-_]/g, '')];
 
 // ---------------------------------------------------------------------------------------
-// Ngăn kéo sticker: bảng chỉ người bấm thấy, 4 hàng x 5 nút sticker, hàng cuối để lật
+// Ngăn kéo sticker: bảng chỉ người bấm thấy, 5 hàng x 5 nút sticker, hàng cuối để lật
 // trang và đổi gói. Mọi trang dựng sẵn một lần; mỗi cú bấm chỉ là tra bảng.
 // custom_id mang đủ trạng thái (s:<khoá>, <:<gói>:<trang>, >:<gói>:<trang>, k:<gói>) nên
 // không giữ phiên nào trong RAM, và bảng đang mở vẫn bấm được sau khi deploy lại.
+//
+// Mỗi lần lật trang là một vòng Việt Nam → Discord (Mỹ) → bot → Discord → Việt Nam, đo được
+// ~0,85 s mà phần của bot chỉ ~0,3 s, nên cách nhanh nhất là bớt số lần phải lật. Tin nhắn
+// kiểu cũ chỉ có 5 hàng (4 hàng sticker + 1 hàng điều hướng = 20 con); Components V2 cho tới
+// 40 thành phần nên chứa được 25 con + hàng điều hướng + dòng tiêu đề (37 thành phần), và
+// mỗi gói 45–50 con chỉ còn 2 trang thay vì 3.
 // ---------------------------------------------------------------------------------------
-const PAGE_SIZE = 20;
+const PAGE_SIZE = 25;
+const IS_COMPONENTS_V2 = 1 << 15; // MessageFlags.IsComponentsV2; discord.js 14.11 chưa có tên này
 const pages = new Map(); // `${gói}:${trang}` → payload dựng sẵn
 const START = packs.some(p => p.id === 'v2') ? 'v2:0' : `${packs[0]?.id}:0`;
 
@@ -150,9 +157,11 @@ function buildPages() {
                     { type: 2, style: 2, label: '▶', custom_id: `>:${pack.id}:${page + 1}`, disabled: page === total - 1 },
                 ],
             });
+            // Components V2 không cho dùng trường content: tiêu đề là một Text Display (type 10).
+            const title = { type: 10, content: `**Capoo ${pack.id}** · trang ${page + 1}/${total} · bấm một con để gửi` };
             pages.set(`${pack.id}:${page}`, {
-                content: `**Capoo ${pack.id}** · trang ${page + 1}/${total} · bấm một con để gửi`,
-                components: rows.map(raw),
+                flags: IS_COMPONENTS_V2,
+                components: [title, ...rows].map(raw),
             });
         }
     });
@@ -219,11 +228,11 @@ const timings = [];
 function note(interaction, kind, tHandler, tDone, extra = {}) {
     if (!/^\d+$/.test(interaction.id ?? '')) return; // đo đạc không bao giờ được làm hỏng việc chính
     const created = createdAt(interaction.id);
-    const raw = rawSeen.get(interaction.id) ?? tHandler;
+    const tRaw = rawSeen.get(interaction.id) ?? tHandler;
     rawSeen.delete(interaction.id);
     timings.push({
         kind, at: new Date(created).toISOString().slice(11, 23),
-        discordToBot: raw - created, djs: tHandler - raw, reply: tDone - tHandler, ...extra,
+        discordToBot: tRaw - created, djs: tHandler - tRaw, reply: tDone - tHandler, ...extra,
     });
     if (timings.length > 40) timings.shift();
 }
@@ -368,7 +377,8 @@ async function onAutocomplete(interaction) {
 async function onCapoo(interaction) {
     const loai = interaction.options.getString('loai');
     if (!loai) {
-        return interaction.reply({ ...(pages.get(START) ?? { content: 'Chưa có sticker nào.' }), ephemeral: true });
+        if (!pages.has(START)) return interaction.reply({ content: "Chưa có sticker nào.", ephemeral: true });
+        return interaction.reply({ ...pages.get(START), ephemeral: true });
     }
     const st = findSticker(loai);
     if (!st) return interaction.reply({ content: 'Capoo này không tồn tại!', ephemeral: true });
@@ -407,7 +417,14 @@ async function onButton(interaction) {
     // Lật trang / đổi gói: update() vừa xác nhận vừa sửa bảng trong một lần gọi.
     const [kind, packId, n] = id.split(':');
     const page = pages.get(`${packId}:${kind === 'k' ? 0 : Number(n)}`) ?? pages.get(START);
-    await interaction.update(page);
+    try {
+        await interaction.update(page);
+    } catch (error) {
+        // Ngăn kéo mở từ bản trước (tin nhắn kiểu cũ, có content) không đổi sang
+        // Components V2 bằng update được: mở một ngăn kéo mới thay cho nó.
+        if (error.status !== 400) throw error;
+        await interaction.reply({ ...page, ephemeral: true });
+    }
     note(interaction, kind === 'k' ? 'đổi gói' : 'lật trang', tHandler, Date.now());
 }
 
