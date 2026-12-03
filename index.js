@@ -22,7 +22,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 // Đổi chuỗi này mỗi lần sửa code: /status trả nó về để biết Koyeb đã chạy bản mới chưa.
-const BUILD = 'luoi-cuon-3';
+const BUILD = 'ngan-keo-5';
 
 // discord.js 14.11 (ghim vì lỗi IPv6) ra đời trước "tên hiển thị" của Discord nên bỏ qua
 // trường global_name. Không có nó, người chưa đặt biệt danh trong server bị webhook gửi
@@ -235,7 +235,6 @@ function status() {
         uptimeSeconds: Math.round(process.uptime()),
         wsPing: client.ws?.ping ?? null,
         httpInteractions: httpState,
-        activity: { enabled: ACTIVITY, appId: appIdKnown },
         timings,
     };
 }
@@ -243,12 +242,6 @@ function status() {
 function startHttp(port = process.env.PORT || 10000) {
     return http.createServer((req, res) => {
         if (req.method === 'POST' && req.url === '/interactions') return onHttpInteraction(req, res);
-        // Activity: trong Discord, proxy <app id>.discordsays.com trỏ thẳng vào GỐC máy chủ này
-        // (Developer Portal chỉ nhận tên miền trần cho root mapping), nên trang nằm ở "/?frame_id=…"
-        // và tài nguyên ở /stickers.json, /img/…, /send. Mở thẳng thì dùng /activity/… cho khỏi đụng
-        // health check ở "/".
-        if (req.method === 'POST' && (req.url === '/activity/send' || req.url === '/send')) return onActivitySend(req, res);
-        if (req.method === 'GET' && (/^\/activity(\/|\?|$)/.test(req.url) || /^\/(stickers\.json|img\/)/.test(req.url) || /^\/\?(.*&)?frame_id=/.test(req.url))) return onActivityGet(req, res);
         // /status cho biết bản đang chạy, số gói, tiến độ app emoji, đã vào Discord chưa,
         // để kiểm sau khi deploy mà không cần mở log trên Koyeb.
         if (req.url === '/status') {
@@ -362,12 +355,7 @@ async function syncAppEmojis() {
 client.once('ready', async () => {
     console.log(`Đã đăng nhập thành công bot: ${client.user.tag}! Capoo đã sẵn sàng!`);
     try {
-        if (!appIdKnown) setAppId(client.application.id);
-        // Bật Activity thì Discord tự tạo lệnh "Launch" (entry point, type 4). Ghi đè cả danh
-        // sách lệnh mà thiếu nó thì Discord từ chối, nên giữ nguyên nó trong danh sách.
-        const existing = await client.rest.get(Routes.applicationCommands(client.user.id));
-        const entryPoints = existing.filter(c => c.type === 4).map(({ id, application_id, version, guild_id, ...keep }) => keep);
-        await client.rest.put(Routes.applicationCommands(client.user.id), { body: [...commands.map(c => c.toJSON()), ...entryPoints] });
+        await client.rest.put(Routes.applicationCommands(client.user.id), { body: commands });
         console.log('Cập nhật lệnh thành công! Các bạn đã có thể dùng /capoo');
     } catch (error) {
         console.error('Lỗi khi cập nhật lệnh:', error);
@@ -439,10 +427,6 @@ async function onAutocomplete(interaction) {
 
 async function onCapoo(interaction) {
     const loai = interaction.options.getString('loai');
-    if (!loai && ACTIVITY) {
-        // discord.js 14.11 chưa có hàm cho LAUNCH_ACTIVITY (type 12): gọi callback trực tiếp.
-        return client.rest.post(Routes.interactionCallback(interaction.id, interaction.token), { body: { type: 12 }, auth: false });
-    }
     if (!loai) {
         if (!pages.has(START)) return interaction.reply({ content: "Chưa có sticker nào.", ephemeral: true });
         return interaction.reply({ ...pages.get(START), ephemeral: true });
@@ -590,7 +574,6 @@ async function loadAppInfo() {
     const { REST } = require('discord.js');
     const app = await new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN).get('/applications/@me');
     setVerifyKey(app.verify_key);
-    setAppId(app.id);
     httpState.endpoint = app.interactions_endpoint_url || null;
     return app;
 }
@@ -702,10 +685,6 @@ async function handleHttpInteraction(i, res, tIn) {
 
     if (i.type === 2 && i.data.name === 'capoo') {
         const loai = i.data.options?.find(o => o.name === 'loai')?.value;
-        if (!loai && ACTIVITY) {
-            json(res, '{"type":12}'); // LAUNCH_ACTIVITY: Discord mở lưới cuộn
-            return noteHttp(i, 'mở Activity', tIn);
-        }
         if (!loai) {
             json(res, pageReplyJson.get(START) ?? '{"type":4,"data":{"content":"Chưa có sticker nào.","flags":64}}');
             return noteHttp(i, 'mở ngăn kéo', tIn);
@@ -746,131 +725,6 @@ async function syncInteractionsEndpoint() {
     }
 }
 
-// ---------------------------------------------------------------------------------------
-// Activity: lưới cuộn kiểu Instagram/Zalo chạy NGAY TRÊN MÁY người dùng (một trang web nhỏ
-// Discord mở bên trong app, activity/index.html). Đổi gói, cuộn, xem ảnh đều không cần tới
-// máy chủ; ảnh có hạn cache 1 năm nên mở lần sau không tải lại. Chỉ lúc chạm một con mới gọi
-// POST /send. Trong Discord, trang được proxy qua <app id>.discordsays.com với URL mapping
-// "/" → mass-anallise-rb7-a2cb58b1.koyeb.app (tên miền trần; Developer Portal không nhận đường dẫn).
-// Bật mặc định (CAPOO_ACTIVITY=0 để tắt): /capoo để trống tên mở thẳng Activity (type 12).
-// Activity được bật trong Developer Portal ngày 03/12/2026 (Activities + URL mapping + iOS/Android).
-// ---------------------------------------------------------------------------------------
-const ACTIVITY = (process.env.CAPOO_ACTIVITY ?? '1') === '1';
-const ACTIVITY_HTML = fs.readFileSync(path.join(__dirname, 'activity', 'index.html'), 'utf8');
-let activityHtml = ACTIVITY_HTML;
-let appIdKnown = null;
-const imgFiles = new Map(); // 'v2/002-capoo-relax.gif' → đường dẫn GIF gốc
-let stickersJson = '';
-
-function renderActivityHtml() {
-    // JSON chèn vào <script>: thoát '<' để chuỗi "</script>" trong dữ liệu không cắt ngang thẻ.
-    activityHtml = ACTIVITY_HTML
-        .replace('__CLIENT_ID__', () => appIdKnown ?? '')
-        .replace('/*__STICKERS__*/null', () => stickersJson.replace(/</g, '\\u003c'));
-}
-
-function setAppId(id) {
-    appIdKnown = id;
-    renderActivityHtml();
-}
-
-function buildActivityData() {
-    imgFiles.clear();
-    stickersJson = JSON.stringify({
-        packs: packs.map(p => ({
-            id: p.id,
-            items: p.items.map(st => {
-                const rel = `${p.id}/${st.file}`;
-                imgFiles.set(rel, st.path);
-                // ?v= đổi theo kích thước file: ảnh đổi thì URL đổi, cache cũ tự bỏ.
-                return { k: st.key, n: label(st.key), i: `img/${rel}?v=${fs.statSync(st.path).size}` };
-            }),
-        })),
-    });
-}
-buildActivityData();
-renderActivityHtml();
-
-function onActivityGet(req, res) {
-    // "/activity/x" (mở thẳng) và "/x" (qua proxy của Discord) là cùng một tài nguyên.
-    const pathname = new URL(req.url, 'http://local').pathname.replace(/^\/activity(?=\/|$)/, '') || '/';
-    if (pathname === '/') {
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
-        return res.end(activityHtml);
-    }
-    if (pathname === '/stickers.json') {
-        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-cache' });
-        return res.end(stickersJson);
-    }
-    const file = pathname.startsWith('/img/') && imgFiles.get(decodeURIComponent(pathname.slice('/img/'.length)));
-    if (!file) {
-        res.writeHead(404);
-        return res.end();
-    }
-    res.writeHead(200, { 'content-type': 'image/gif', 'cache-control': 'public, max-age=31536000, immutable' });
-    fs.createReadStream(file).pipe(res);
-}
-
-const sendGate = new Map();      // phiên Activity → lúc gửi gần nhất (chặn bấm dồn)
-const instanceCache = new Map(); // phiên Activity → { at, data } lấy từ Discord
-
-async function onActivitySend(req, res) {
-    const reply = (code, message) => {
-        res.writeHead(code, { 'content-type': 'text/plain; charset=utf-8' });
-        res.end(message);
-    };
-    let body = '';
-    for await (const chunk of req) {
-        body += chunk;
-        if (body.length > 2048) return reply(413, 'Dữ liệu quá dài');
-    }
-    let instanceId, key;
-    try {
-        ({ instance_id: instanceId, key } = JSON.parse(body));
-    } catch {
-        return reply(400, 'Sai dữ liệu');
-    }
-    const st = gifs[key];
-    if (!st || typeof instanceId !== 'string' || !/^[\w.-]{1,128}$/.test(instanceId)) return reply(400, 'Sai dữ liệu');
-    const now = Date.now();
-    if (now - (sendGate.get(instanceId) ?? 0) < 350) return reply(429, 'Chậm lại chút nhé');
-    if (sendGate.size > 500) sendGate.clear();
-    sendGate.set(instanceId, now);
-
-    // Không tin dữ liệu từ trang: hỏi Discord phiên này ở kênh nào và ai đang mở.
-    let inst = instanceCache.get(instanceId);
-    if (!inst || now - inst.at > 60000) {
-        try {
-            inst = { at: now, data: await client.rest.get(`/applications/${appIdKnown}/activity-instances/${instanceId}`) };
-        } catch {
-            return reply(403, 'Phiên Activity không hợp lệ');
-        }
-        if (instanceCache.size > 500) instanceCache.clear();
-        instanceCache.set(instanceId, inst);
-    }
-    const { channel_id: channelId, guild_id: guildId } = inst.data.location ?? {};
-    if (!guildId) return reply(400, 'Chỉ gửi được trong server');
-
-    // Phiên có đúng một người thì gửi dưới tên người đó. Đông hơn thì không biết ai vừa chạm
-    // (muốn biết phải thêm OAuth), nên gửi dưới tên Capoo.
-    let sender = { username: 'Capoo' };
-    if (inst.data.users?.length === 1) {
-        try {
-            const guild = client.guilds.cache.get(guildId) ?? await client.guilds.fetch(guildId);
-            const member = await guild.members.fetch(inst.data.users[0]);
-            sender = who(member, member.user);
-        } catch { /* giữ tên Capoo */ }
-    }
-    try {
-        const channel = client.channels.cache.get(channelId) ?? await client.channels.fetch(channelId);
-        await sendViaWebhook(channel, { files: [await fileOf(st)], ...sender });
-        reply(200, 'ok');
-    } catch (error) {
-        console.error('[LỖI] gửi từ Activity:', error.message);
-        reply(500, 'Gửi không được');
-    }
-}
-
 // Lỗi lọt khỏi các handler async không được làm sập cả bot (Node 20 mặc định thoát tiến
 // trình khi có promise bị từ chối mà không ai bắt).
 process.on('unhandledRejection', error => console.error('[unhandledRejection]', error));
@@ -893,4 +747,4 @@ if (require.main === module) {
 }
 
 // Cho script kiểm thử gọi thẳng các hàm mà không đăng nhập Discord.
-module.exports = { gifs, packs, pages, pageUpdateJson, pageReplyJson, getList: () => ({ listPage, listUpdateJson }), onListSelect, START, buildPages, syncAppEmojis, emojiState, onButton, onCapoo, onAutocomplete, sendViaWebhook, who, client, status, startHttp, setVerifyKey, httpState, setAppId };
+module.exports = { gifs, packs, pages, pageUpdateJson, pageReplyJson, getList: () => ({ listPage, listUpdateJson }), onListSelect, START, buildPages, syncAppEmojis, emojiState, onButton, onCapoo, onAutocomplete, sendViaWebhook, who, client, status, startHttp, setVerifyKey, httpState };

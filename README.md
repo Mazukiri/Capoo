@@ -8,7 +8,6 @@ This project is specifically tailored for **Bugcat Capoo** lovers!
 
 - **Auto-Animated Emoji Upgrade:** Send a static emoji (e.g., `<:capoo_love:1234>`) and the bot will instantly replace your message with a webhook containing the animated GIF version.
 - **Fuzzy Matching Name Recognition:** Don't worry about exact filenames. If your uploaded emoji is named `:1568bugcat94:`, the bot is smart enough to match it with `bugcat94`.
-- **Scrolling Sticker Grid (Discord Activity):** Run `/capoo` with no name to open an Instagram/Zalo-style grid inside Discord: all packs in one smooth scroll with tabs, images cached on the device, tap to send as yourself.
 - **Sticker Drawer:** Run `/capoo` with no name to open a private drawer of animated buttons (20 per page, one tap sends). Every folder in `gif/` becomes a pack; the button icons are the bot's own Application Emojis, so they don't use the server's emoji slots.
 - **Slash Commands Available:** Use `/capoo <name>` with autocomplete to send a specific Capoo straight away.
 - **Ultra-Fast Connectivity:** Hardcoded with custom Node.js DNS hooks and backwards-compatible dependencies to bypass restrictive IPv6 environments (like Render's Free Tier) and maintain a stable 24/7 WebSocket connection.
