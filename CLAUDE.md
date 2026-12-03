@@ -48,6 +48,14 @@ If the webhook path fails (DMs, missing permissions), the bot posts the GIF itse
 
 **Threads**: threads have no webhooks of their own (and discord.js 14.11 doesn't give `ThreadChannel` a `fetchWebhooks`), so `sendViaWebhook` uses the parent channel's webhook with `threadId`. Webhooks are cached per channel; on a failed send the cache entry is dropped and the send retried once.
 
+### Interactions over HTTP (Interactions Endpoint URL)
+
+Since `ngan-keo-4` the app's **Interactions Endpoint URL** is `https://mass-anallise-rb7-a2cb58b1.koyeb.app/interactions`, so Discord no longer sends `INTERACTION_CREATE` over the gateway: it POSTs every interaction to `/interactions`, the bot checks the Ed25519 signature (Node's built-in `crypto`, public key from `GET /applications/@me`, loaded **before** the HTTP server starts) and answers in the HTTP response itself — prebuilt JSON strings in `pageUpdateJson` / `pageReplyJson` for flips and the drawer, `{"type":6}` then a webhook send for stickers, `{"type":5}` then send + delete `@original` for `/capoo <name>`, `{"type":8}` for autocomplete. Local handling is ~1 ms. The gateway is still needed for `messageCreate`.
+
+- On `ready`, `syncInteractionsEndpoint()` sets or clears the URL with `PATCH /applications/@me` to match `HTTP_INTERACTIONS` (env, default `1`). Discord validates the URL with a PING first; during a Koyeb rolling deploy the PING can hit the old instance, so it retries every 30 s (6 tries). `/status.httpInteractions` shows `endpoint`, `keyLoaded`, `lastError`.
+- **To go back to the gateway**: set `HTTP_INTERACTIONS=0` (or change the default) and deploy; the bot clears the URL and the `interactionCreate` handlers take over again.
+- Measured from Vietnam (15 flips vs 10 on the gateway): median 0.90 s vs 1.02 s, worst 1.31 s vs 2.08 s, flips over 1.5 s 0/15 vs 3/10. The bot's part dropped from 240–420 ms (callback POST) to 0–2 ms; Discord→bot over HTTP is 55–250 ms (gateway: 30–120 ms). Sticker click → visible message ~1.5 s (was 1.6–2.9 s).
+
 ### Application Emoji sync
 
 On `ready`, `syncAppEmojis()` runs in the background: one `GET /applications/{id}/emojis`, then uploads (one at a time) only the drawer stickers whose emoji is missing, from `emoji/<pack>/<file>.gif`. Emoji name = `<pack>_<stem>` with non-word chars → `_`, max 32 chars. Pages are rebuilt every 10 uploads and at the end; until a sticker's emoji exists its button shows a short text label instead.
