@@ -22,7 +22,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 // Đổi chuỗi này mỗi lần sửa code: /status trả nó về để biết Koyeb đã chạy bản mới chưa.
-const BUILD = 'ngan-keo-5';
+const BUILD = 'go-http-1';
 
 // discord.js 14.11 (ghim vì lỗi IPv6) ra đời trước "tên hiển thị" của Discord nên bỏ qua
 // trường global_name. Không có nó, người chưa đặt biệt danh trong server bị webhook gửi
@@ -553,7 +553,7 @@ client.on('messageCreate', async (message) => {
 // app qua PATCH /applications/@me. Gỡ URL thì Discord quay về gateway và các handler
 // interactionCreate ở trên chạy lại như cũ.
 // ---------------------------------------------------------------------------------------
-const HTTP_INTERACTIONS = (process.env.HTTP_INTERACTIONS ?? '1') === '1';
+const HTTP_INTERACTIONS = (process.env.HTTP_INTERACTIONS ?? '0') === '1';
 const PUBLIC_URL = process.env.PUBLIC_URL || 'https://mass-anallise-rb7-a2cb58b1.koyeb.app';
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 let verifyKey = null;
