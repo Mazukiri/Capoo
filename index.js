@@ -19,9 +19,10 @@ const { Client, GatewayIntentBits, Partials, Routes, SlashCommandBuilder, Attach
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 // Đổi chuỗi này mỗi lần sửa code: /status trả nó về để biết Koyeb đã chạy bản mới chưa.
-const BUILD = 'ngan-keo-3';
+const BUILD = 'ngan-keo-4';
 
 // discord.js 14.11 (ghim vì lỗi IPv6) ra đời trước "tên hiển thị" của Discord nên bỏ qua
 // trường global_name. Không có nó, người chưa đặt biệt danh trong server bị webhook gửi
@@ -134,8 +135,13 @@ function stickerButton(st) {
     return button;
 }
 
+const pageUpdateJson = new Map(); // `${gói}:${trang}` → '{"type":7,...}' (lật trang)
+const pageReplyJson = new Map();  // `${gói}:${trang}` → '{"type":4,...}' (mở ngăn kéo)
+
 function buildPages() {
     pages.clear();
+    pageUpdateJson.clear();
+    pageReplyJson.clear();
     packs.forEach((pack, pi) => {
         const total = Math.ceil(pack.items.length / PAGE_SIZE);
         for (let page = 0; page < total; page++) {
@@ -159,18 +165,21 @@ function buildPages() {
             });
             // Components V2 không cho dùng trường content: tiêu đề là một Text Display (type 10).
             const title = { type: 10, content: `**Capoo ${pack.id}** · trang ${page + 1}/${total} · bấm một con để gửi` };
-            pages.set(`${pack.id}:${page}`, {
-                flags: IS_COMPONENTS_V2,
-                components: [title, ...rows].map(raw),
-            });
+            const components = [title, ...rows];
+            const key = `${pack.id}:${page}`;
+            pages.set(key, { flags: IS_COMPONENTS_V2, components: components.map(raw) });
+            // Bản JSON dựng sẵn để trả thẳng trong HTTP response khi Discord gọi tới /interactions.
+            pageUpdateJson.set(key, JSON.stringify({ type: 7, data: { flags: IS_COMPONENTS_V2, components } }));
+            pageReplyJson.set(key, JSON.stringify({ type: 4, data: { flags: IS_COMPONENTS_V2 | 64, components } }));
         }
     });
 }
 buildPages();
 
 // ---------------------------------------------------------------------------------------
-// Máy chủ HTTP cho health check của Koyeb. Dùng http có sẵn của Node thay cho Express:
-// chỉ có hai đường, khỏi kéo thêm một thư viện (~7 MB RAM).
+// Máy chủ HTTP: health check của Koyeb, /status, và /interactions (Discord gọi thẳng, xem
+// mục "Tương tác qua HTTP"). Dùng http có sẵn của Node thay cho Express: khỏi kéo thêm một
+// thư viện (~7 MB RAM).
 // ---------------------------------------------------------------------------------------
 const emojiState = { want: 0, have: 0, uploaded: 0, failed: 0, done: false };
 
@@ -186,13 +195,14 @@ function status() {
         rssMB: Math.round(process.memoryUsage().rss / 1048576),
         uptimeSeconds: Math.round(process.uptime()),
         wsPing: client.ws?.ping ?? null,
+        httpInteractions: httpState,
         timings,
     };
 }
 
-function startHttp() {
-    const port = process.env.PORT || 10000;
-    http.createServer((req, res) => {
+function startHttp(port = process.env.PORT || 10000) {
+    return http.createServer((req, res) => {
+        if (req.method === 'POST' && req.url === '/interactions') return onHttpInteraction(req, res);
         // /status cho biết bản đang chạy, số gói, tiến độ app emoji, đã vào Discord chưa,
         // để kiểm sau khi deploy mà không cần mở log trên Koyeb.
         if (req.url === '/status') {
@@ -312,6 +322,8 @@ client.once('ready', async () => {
         console.error('Lỗi khi cập nhật lệnh:', error);
     }
     syncAppEmojis().catch(error => console.error('[LỖI] đồng bộ app emoji:', error));
+    if (!httpState.keyLoaded) await loadAppInfo().catch(error => console.error('[LỖI] lấy khoá công khai của app:', error.message));
+    syncInteractionsEndpoint().catch(error => console.error('[LỖI] Interactions Endpoint URL:', error));
 });
 
 // ---------------------------------------------------------------------------------------
@@ -477,23 +489,196 @@ client.on('messageCreate', async (message) => {
     }
 });
 
+// ---------------------------------------------------------------------------------------
+// Tương tác qua HTTP (Interactions Endpoint URL).
+// Qua gateway, Discord đẩy tương tác tới bot rồi bot phải gọi ngược
+// POST /interactions/{id}/{token}/callback; riêng lần gọi đó đo được 240–420 ms. Khi app có
+// Interactions Endpoint URL, Discord POST thẳng tới /interactions ở đây và bot trả lời ngay
+// trong HTTP response bằng JSON dựng sẵn, bỏ hẳn lần gọi ngược kia.
+// Bật/tắt bằng HTTP_INTERACTIONS (mặc định bật): lúc khởi động bot tự đặt hoặc gỡ URL của
+// app qua PATCH /applications/@me. Gỡ URL thì Discord quay về gateway và các handler
+// interactionCreate ở trên chạy lại như cũ.
+// ---------------------------------------------------------------------------------------
+const HTTP_INTERACTIONS = (process.env.HTTP_INTERACTIONS ?? '1') === '1';
+const PUBLIC_URL = process.env.PUBLIC_URL || 'https://mass-anallise-rb7-a2cb58b1.koyeb.app';
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+let verifyKey = null;
+const httpState = { wanted: HTTP_INTERACTIONS, endpoint: null, keyLoaded: false, lastError: null };
+
+function setVerifyKey(hex) {
+    verifyKey = crypto.createPublicKey({
+        key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(hex, 'hex')]),
+        format: 'der',
+        type: 'spki',
+    });
+    httpState.keyLoaded = true;
+}
+
+// Khoá công khai phải có TRƯỚC khi máy chủ HTTP nhận việc, nếu không tương tác tới sớm sẽ
+// bị từ chối chữ ký. Gọi REST thẳng bằng token, không đợi gateway.
+async function loadAppInfo() {
+    const { REST } = require('discord.js');
+    const app = await new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN).get('/applications/@me');
+    setVerifyKey(app.verify_key);
+    httpState.endpoint = app.interactions_endpoint_url || null;
+    return app;
+}
+
+function verifyDiscord(req, body) {
+    const sig = req.headers['x-signature-ed25519'];
+    const ts = req.headers['x-signature-timestamp'];
+    if (!verifyKey || typeof sig !== 'string' || typeof ts !== 'string') return false;
+    try {
+        return crypto.verify(null, Buffer.concat([Buffer.from(ts), body]), verifyKey, Buffer.from(sig, 'hex'));
+    } catch {
+        return false;
+    }
+}
+
+function noteHttp(i, kind, tIn) {
+    if (!/^\d+$/.test(i.id ?? '')) return;
+    timings.push({ kind, via: 'http', at: new Date(createdAt(i.id)).toISOString().slice(11, 23), discordToBot: tIn - createdAt(i.id), reply: Date.now() - tIn });
+    if (timings.length > 40) timings.shift();
+}
+
+function avatarFromRaw(i, user) {
+    const cdn = 'https://cdn.discordapp.com';
+    const ext = hash => (hash.startsWith('a_') ? 'gif' : 'png');
+    if (i.member?.avatar && i.guild_id) return `${cdn}/guilds/${i.guild_id}/users/${user.id}/avatars/${i.member.avatar}.${ext(i.member.avatar)}`;
+    if (user.avatar) return `${cdn}/avatars/${user.id}/${user.avatar}.${ext(user.avatar)}`;
+    return `${cdn}/embed/avatars/${Number((BigInt(user.id) >> 22n) % 6n)}.png`;
+}
+
+async function sendStickerFromRaw(i, st) {
+    const user = i.member?.user ?? i.user;
+    const sender = { username: i.member?.nick || user.global_name || user.username, avatarURL: avatarFromRaw(i, user) };
+    const file = await fileOf(st);
+    try {
+        const channel = client.channels.cache.get(i.channel_id) ?? await client.channels.fetch(i.channel_id);
+        await sendViaWebhook(channel, { files: [file], ...sender });
+    } catch (error) {
+        // Không giả danh được (tin nhắn riêng, thiếu quyền webhook...) thì để bot gửi công khai.
+        await client.rest.post(Routes.webhook(i.application_id, i.token), { body: {}, files: [{ name: st.file, data: file.attachment }] });
+    }
+}
+
+const json = (res, body) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(body);
+};
+
+async function onHttpInteraction(req, res) {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const tIn = Date.now();
+    const body = Buffer.concat(chunks);
+    if (!verifyDiscord(req, body)) {
+        res.writeHead(401);
+        return res.end('invalid request signature');
+    }
+    let i;
+    try {
+        i = JSON.parse(body);
+    } catch {
+        res.writeHead(400);
+        return res.end();
+    }
+    try {
+        await handleHttpInteraction(i, res, tIn);
+    } catch (error) {
+        console.error('[LỖI] tương tác HTTP:', error);
+        if (!res.headersSent) {
+            res.writeHead(500);
+            res.end();
+        }
+    }
+}
+
+async function handleHttpInteraction(i, res, tIn) {
+    if (i.type === 1) return json(res, '{"type":1}'); // PING Discord dùng để kiểm URL
+
+    if (i.type === 4) { // gợi ý tên cho /capoo
+        const focused = String(i.data.options?.find(o => o.focused)?.value ?? '').toLowerCase();
+        const choices = KEYS.filter(key => key.includes(focused)).slice(0, 25).map(key => ({ name: key, value: key }));
+        return json(res, JSON.stringify({ type: 8, data: { choices } }));
+    }
+
+    if (i.type === 3) { // bấm nút trong ngăn kéo
+        const id = i.data.custom_id;
+        if (id.startsWith('s:')) {
+            json(res, '{"type":6}'); // xác nhận mà không đụng tới bảng: ngăn kéo vẫn mở
+            noteHttp(i, 'sticker', tIn);
+            const st = gifs[id.slice(2)];
+            if (st) await sendStickerFromRaw(i, st);
+            return;
+        }
+        const [kind, packId, n] = id.split(':');
+        json(res, pageUpdateJson.get(`${packId}:${kind === 'k' ? 0 : Number(n)}`) ?? pageUpdateJson.get(START));
+        return noteHttp(i, kind === 'k' ? 'đổi gói' : 'lật trang', tIn);
+    }
+
+    if (i.type === 2 && i.data.name === 'capoo') {
+        const loai = i.data.options?.find(o => o.name === 'loai')?.value;
+        if (!loai) {
+            json(res, pageReplyJson.get(START) ?? '{"type":4,"data":{"content":"Chưa có sticker nào.","flags":64}}');
+            return noteHttp(i, 'mở ngăn kéo', tIn);
+        }
+        const st = findSticker(String(loai));
+        if (!st) return json(res, '{"type":4,"data":{"content":"Capoo này không tồn tại!","flags":64}}');
+        json(res, '{"type":5,"data":{"flags":64}}'); // "đang nghĩ…" chỉ người gọi thấy, xoá ngay sau khi gửi
+        await sendStickerFromRaw(i, st);
+        return client.rest.delete(Routes.webhookMessage(i.application_id, i.token, '@original')).catch(() => {});
+    }
+
+    return json(res, '{"type":4,"data":{"content":"Lệnh này không còn dùng nữa.","flags":64}}');
+}
+
+// Đặt (hoặc gỡ) Interactions Endpoint URL của app cho khớp HTTP_INTERACTIONS. Discord gửi
+// PING kiểm URL trước khi nhận; lúc Koyeb đang chuyển bản, PING có thể rơi vào bản cũ chưa
+// có /interactions nên thử lại vài lần.
+async function syncInteractionsEndpoint() {
+    const want = HTTP_INTERACTIONS ? `${PUBLIC_URL}/interactions` : null;
+    for (let attempt = 1; attempt <= 6; attempt++) {
+        try {
+            const app = await client.rest.get('/applications/@me');
+            if ((app.interactions_endpoint_url || null) === want) {
+                httpState.endpoint = want;
+                httpState.lastError = null;
+                return;
+            }
+            const updated = await client.rest.patch('/applications/@me', { body: { interactions_endpoint_url: want } });
+            httpState.endpoint = updated.interactions_endpoint_url || null;
+            httpState.lastError = null;
+            console.log(`Interactions Endpoint URL: ${httpState.endpoint ?? '(đã gỡ, dùng gateway)'}`);
+            return;
+        } catch (error) {
+            httpState.lastError = `${attempt}: ${error.message}`;
+            console.error(`[LỖI] đặt Interactions Endpoint URL (lần ${attempt}):`, error.message);
+            await new Promise(resolve => setTimeout(resolve, 30000));
+        }
+    }
+}
+
 // Lỗi lọt khỏi các handler async không được làm sập cả bot (Node 20 mặc định thoát tiến
 // trình khi có promise bị từ chối mà không ai bắt).
 process.on('unhandledRejection', error => console.error('[unhandledRejection]', error));
 
 if (require.main === module) {
-    startHttp();
-    console.log("Token check:", process.env.DISCORD_TOKEN ? "CÓ TOKEN, độ dài: " + process.env.DISCORD_TOKEN.length : "KHÔNG CÓ TOKEN");
-    if (process.env.DISCORD_TOKEN && process.env.DISCORD_TOKEN !== 'your_bot_token_here') {
+    (async () => {
+        const hasToken = process.env.DISCORD_TOKEN && process.env.DISCORD_TOKEN !== 'your_bot_token_here';
+        console.log("Token check:", hasToken ? "CÓ TOKEN, độ dài: " + process.env.DISCORD_TOKEN.length : "KHÔNG CÓ TOKEN");
+        if (hasToken) {
+            await loadAppInfo().catch(error => console.error('[LỖI] lấy khoá công khai của app:', error.message));
+        }
+        startHttp();
+        if (!hasToken) return console.log("Vui lòng điền biến môi trường DISCORD_TOKEN vào file .env!");
         client.login(process.env.DISCORD_TOKEN).then(() => {
             console.log("=> LOGIN API THÀNH CÔNG, ĐANG ĐỢI WEBSOCKET GATEWAY KẾT NỐI...");
         }).catch(error => {
             console.error("LỖI KHI ĐĂNG NHẬP BOT:", error);
         });
-    } else {
-        console.log("Vui lòng điền biến môi trường DISCORD_TOKEN vào file .env!");
-    }
+    })();
 }
 
 // Cho script kiểm thử gọi thẳng các hàm mà không đăng nhập Discord.
-module.exports = { gifs, packs, pages, START, buildPages, syncAppEmojis, emojiState, onButton, onCapoo, onAutocomplete, sendViaWebhook, who, client, status };
+module.exports = { gifs, packs, pages, pageUpdateJson, pageReplyJson, START, buildPages, syncAppEmojis, emojiState, onButton, onCapoo, onAutocomplete, sendViaWebhook, who, client, status, startHttp, setVerifyKey, httpState };
