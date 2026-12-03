@@ -8,7 +8,8 @@ This project is specifically tailored for **Bugcat Capoo** lovers!
 
 - **Auto-Animated Emoji Upgrade:** Send a static emoji (e.g., `<:capoo_love:1234>`) and the bot will instantly replace your message with a webhook containing the animated GIF version.
 - **Fuzzy Matching Name Recognition:** Don't worry about exact filenames. If your uploaded emoji is named `:1568bugcat94:`, the bot is smart enough to match it with `bugcat94`.
-- **Slash Commands Available:** Use `/capoo` to browse a limited list of Capoo emojis directly from the Discord command menu.
+- **Sticker Drawer:** Run `/capoo` with no name to open a private drawer of animated buttons (20 per page, one tap sends). Every folder in `gif/` becomes a pack; the button icons are the bot's own Application Emojis, so they don't use the server's emoji slots.
+- **Slash Commands Available:** Use `/capoo <name>` with autocomplete to send a specific Capoo straight away.
 - **Ultra-Fast Connectivity:** Hardcoded with custom Node.js DNS hooks and backwards-compatible dependencies to bypass restrictive IPv6 environments (like Render's Free Tier) and maintain a stable 24/7 WebSocket connection.
 
 ---
@@ -68,7 +69,7 @@ Within seconds, the bot will bypass all DNS restrictions, connect safely via IPv
 
 - **Node.js 20 LTS**
 - **Discord.js v14.11.0** (Downgraded deliberately to avoid undici IPv6 issues)
-- **Express.js** (Used as a dummy webserver to satisfy cloud provider health checks)
+- **Node.js `http`** (a tiny built-in web server that answers cloud provider health checks and `/status`)
 
 ## 📝 License
 

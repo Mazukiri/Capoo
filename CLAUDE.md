@@ -7,61 +7,75 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bash
 npm start          # Run the bot (node index.js)
 npm install        # Install dependencies
+bash scripts/prep-emoji.sh   # Build emoji/<pack>/*.gif (96 px button icons) from gif/; needs ImageMagick, run locally
 ```
 
-No build step, no tests. The bot runs directly with Node.js 20.
+No build step, no test suite in the repo. The bot runs directly with Node.js 20. `index.js` only starts the HTTP server and logs in when run directly (`require.main === module`); requiring it from a script gives you the handlers (`onButton`, `onCapoo`, `onAutocomplete`, `syncAppEmojis`, …) without touching Discord, which is how changes were tested offline with fake interactions.
+
+`scripts/` is git-ignored on purpose (local tools only).
 
 ## Environment
 
-Copy `.env.example` to `.env` and set:
-```
-DISCORD_TOKEN=your_bot_token_here
-```
-
-Optionally `CAPOO_VERSION=v1` to serve the old image set. For cloud deployment, also set `PORT=10000`.
+Copy `.env.example` to `.env` and set `DISCORD_TOKEN`. For cloud deployment, also set `PORT=10000`.
+`CAPOO_VERSION` is only read by `scripts/sync-emojis.js` (which PNG set to upload as static server emoji). The bot itself loads every pack.
 
 ## Architecture
 
-Everything lives in a single file: `index.js`. There are no modules or subdirectories beyond assets.
+Everything lives in a single file: `index.js`.
 
-### Emoji registry (`gifs` object)
+### Sticker registry and packs
 
-On startup, `index.js` builds an in-memory `gifs` map of `name → { path, attachmentName }` from two sources, loaded in this order:
+Every folder `gif/<pack>/` (currently `v1`, `v2`, `v3`) is a pack. For each GIF the key is the matching PNG's stem from `png/<pack>/` (lowercased, e.g. `002-capoo-relax`), or the GIF name minus its leading number if there is no PNG. Keys are unique across all packs (checked: 142 keys, no collisions), so typing `:name:` works for every pack at once. `gifsNormalized` maps keys with `-`/`_` stripped, since Discord often turns `-` into `_`.
 
-1. `./png/<VERSION>/` — static PNG files (non-animated; usable without Nitro)
-2. `./gif/<VERSION>/` — animated GIF files; these are what actually get sent
+Byte-identical GIFs within a pack (v2 has `015-capoo-hook` = `051-capoo-hang`) keep both keys for typing but show once in the drawer. Files are compared only when their sizes collide, so startup does not read the whole collection.
 
-`VERSION` comes from the `CAPOO_VERSION` env var and defaults to `v2`. It is deliberately **not** named `VERSION` — the Koyeb service still has a stale `VERSION=v1` set in its dashboard that would override the default. The PNG of a
-matching name only supplies the lookup key; the GIF supplies the bytes.
+GIF bytes are loaded lazily (`fileOf`): a sticker is read from disk the first time it is sent and kept in RAM after that.
 
-File names follow the pattern `<id>-<emojiname>.png/gif`. The leading `<id>-` is stripped and the extension removed to form the key (e.g., `1568-bugcat94.gif` → key `bugcat94`). GIFs take precedence over PNGs since they're loaded second.
-
-`gifs.json` is **not used at runtime** — it's a reference catalog of external GIF URLs, not loaded by the bot. All serving is done via local files.
+`gifs.json` is **not used at runtime**.
 
 ### How the bot works
 
-The bot has two features, both send emoji as webhook messages to impersonate the triggering user:
+All sends go through a channel webhook so the message shows the sender's name and avatar (server nickname > global display name > username; server avatar if set).
 
-1. **`/capoo` slash command** — autocomplete-enabled command letting users pick an emoji by name. The bot defers the reply ephemerally, sends via webhook, then deletes the ephemeral reply.
+1. **Sticker drawer** — `/capoo` with no name replies with an ephemeral message: 4 rows × 5 sticker buttons plus a nav row `◀ v1 v2 v3 ▶` (with more than 3 packs the pack buttons collapse into one "next pack" button). Button icons are **Application Emojis** (owned by the bot, 2,000 slots, not counted against the server's emoji slots). All pages are built once (`buildPages`) and each row is wrapped in `{ toJSON }` so discord.js sends it as-is instead of re-running its builders/validators. `custom_id` carries all state (`s:<key>`, `<:<pack>:<page>`, `>:<pack>:<page>`, `k:<pack>`), so there is no per-user session and old drawers keep working after a redeploy.
+   - Sticker click: `deferUpdate()` and the webhook send run **in parallel** (one round trip saved); the drawer stays open.
+   - Page/pack switch: a single `interaction.update()` with the prebuilt page.
+2. **`/capoo <name>`** — autocomplete over all keys (Discord caps it at 25 suggestions). `deferReply` runs in parallel with the webhook send, then the ephemeral reply is deleted.
+3. **Auto-replacement on `messageCreate`** — regex matches `:name:` and `<:name:id>` (exact match after stripping `-`/`_`; substring matching used to delete normal messages like "10:30:"). Messages without `:` skip the regex. The webhook send and the deletion of the original run in parallel.
 
-2. **Auto-replacement on `messageCreate`** — regex matches `:name:` text syntax and `<:name:id>` Discord emoji syntax. On a hit, the bot deletes the original message and resends it as a webhook with the GIF attached.
+If the webhook path fails (DMs, missing permissions), the bot posts the GIF itself.
 
-**Fuzzy matching**: both paths strip `[-_]` from emoji names before comparing, since Discord sometimes converts `-` to `_` in emoji names.
+**Threads**: threads have no webhooks of their own (and discord.js 14.11 doesn't give `ThreadChannel` a `fetchWebhooks`), so `sendViaWebhook` uses the parent channel's webhook with `threadId`. Webhooks are cached per channel; on a failed send the cache entry is dropped and the send retried once.
+
+### Application Emoji sync
+
+On `ready`, `syncAppEmojis()` runs in the background: one `GET /applications/{id}/emojis`, then uploads (one at a time) only the drawer stickers whose emoji is missing, from `emoji/<pack>/<file>.gif`. Emoji name = `<pack>_<stem>` with non-word chars → `_`, max 32 chars. Pages are rebuilt every 10 uploads and at the end; until a sticker's emoji exists its button shows a short text label instead.
+
+`emoji/` is generated locally by `scripts/prep-emoji.sh` and committed (Koyeb has no image library): fit into 96×96 keeping aspect ratio (no square padding — Discord fits emoji into the box anyway, and padding produced black bars), `-layers OptimizeTransparency` (plain `Optimize` crops the first frame smaller than the canvas, which some decoders fill with black), each file ≤ 256 KiB (Discord's limit). Re-encoding the full-size GIFs with ImageMagick made v1/v2 *larger* (they were already well optimised), so `gif/` is left untouched.
+
+### Performance notes
+
+- `MessageManager` cache is 0 (the bot never reads old messages). **Do not** zero the member cache: `message.member` in discord.js 14.11 reads from it, and nicknames would be lost.
+- `User.prototype._patch` is wrapped to keep `global_name`, which discord.js 14.11 predates.
+- `process.on('unhandledRejection')` logs instead of letting Node 20 kill the bot.
 
 ### IPv4 DNS patch
 
 The top of `index.js` monkey-patches `dns.lookup` to always force `family: 4`. This is required to maintain a stable WebSocket connection on Koyeb's free tier, which has broken IPv6. **Do not remove this patch.**
 
-### Express health-check server
+### HTTP server
 
-An Express server listens on `PORT` (default `10000`) and responds to `GET /` with `"Bot is ALIVE!"`. This satisfies cloud provider health checks. It has no other routes.
+Node's built-in `http` (no Express) listens on `PORT` (default `10000`): `GET /status` returns JSON (`build`, `packs`, `emojiCount`, `appEmojis` sync progress, `loggedIn`, `guilds`, `rssMB`, `uptimeSeconds`); every other path answers `Bot is ALIVE!` for health checks. Bump the `BUILD` constant whenever the code changes, so `/status` shows whether Koyeb runs the new version.
 
 ### Discord.js version pin
 
-`discord.js` is pinned to `14.11.0` (not latest). Newer versions use `undici` internals that cause IPv6 connection failures in the target hosting environment. Keep this pin when updating dependencies.
+`discord.js` is pinned to `14.11.0` (not latest). Newer versions use `undici` internals that cause IPv6 connection failures in the target hosting environment. Keep this pin when updating dependencies. 14.11 has no Components V2 and no Application Emoji manager, which is why the drawer uses classic action rows and raw REST calls.
+
+## Deploy
+
+Pushing `main` deploys to Koyeb (app `mass-anallise`, service `capoo`, region Washington). Watch `gh api repos/Mazukiri/Capoo/deployments` and check `/status` on the service URL afterwards.
 
 ## Adding new emojis
 
-- **Local file**: drop the file in `./gif/<VERSION>/` (animated) and `./png/<VERSION>/` (static) under the same `<id>-<name>` stem. For `v2` the lookup key is the full PNG stem, e.g. `002-capoo-relax`.
-- **Server emoji**: `npm run sync-emojis -- --dry` then `npm run sync-emojis` uploads the PNGs as static server emojis on every guild the bot is in, diffing by name so only changes cost requests. See `scripts/README.md`. Uploading is optional — the bot also matches `:name:` typed as plain text.
-- **Slash command autocomplete limit**: Discord limits autocomplete responses to 25 items. The autocomplete handler already slices to 25 (`filtered.slice(0, 25)`), so users must type enough to narrow the list.
+- **Sticker**: drop `<id>-<name>.gif` into `gif/<pack>/` (and the static `<id>-<name>.png` into `png/<pack>/` if it should also exist as a server emoji), run `bash scripts/prep-emoji.sh`, commit `gif/`, `png/` and `emoji/`. A new folder in `gif/` is a new pack. The bot uploads the missing Application Emoji by itself on the next start.
+- **Server emoji**: `npm run sync-emojis -- --dry` then `npm run sync-emojis` uploads the PNGs of `CAPOO_VERSION` as static server emojis, diffing by name. See `scripts/README.md`. Optional — the bot also matches `:name:` typed as plain text.
