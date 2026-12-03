@@ -52,6 +52,7 @@
 <script>
 'use strict';
 const CLIENT_ID = '__CLIENT_ID__';
+window.__STICKERS__ = /*__STICKERS__*/null;
 const params = new URLSearchParams(location.search);
 const instanceId = params.get('instance_id');
 // Trong Discord trang nằm ở gốc proxy "/", mở thẳng thì ở "/activity": mọi đường dẫn tính từ đây.
@@ -95,7 +96,9 @@ async function send(tile) {
 }
 
 (async () => {
-  const data = await (await fetch(BASE + 'stickers.json')).json();
+  // Danh sách sticker nằm sẵn trong trang (máy chủ điền lúc khởi động): khỏi tốn thêm một
+  // vòng mạng (~0,34 s từ Việt Nam) để lấy stickers.json. Mở thẳng file HTML thì mới phải lấy.
+  const data = window.__STICKERS__ ?? await (await fetch(BASE + 'stickers.json')).json();
   const tabs = document.getElementById('tabs');
   const main = document.getElementById('packs');
   for (const pack of data.packs) {
