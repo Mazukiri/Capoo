@@ -22,7 +22,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 // Đổi chuỗi này mỗi lần sửa code: /status trả nó về để biết Koyeb đã chạy bản mới chưa.
-const BUILD = 'ngan-keo-4';
+const BUILD = 'ngan-keo-5';
 
 // discord.js 14.11 (ghim vì lỗi IPv6) ra đời trước "tên hiển thị" của Discord nên bỏ qua
 // trường global_name. Không có nó, người chưa đặt biệt danh trong server bị webhook gửi
@@ -163,7 +163,9 @@ function buildPages() {
                     { type: 2, style: 2, label: '▶', custom_id: `>:${pack.id}:${page + 1}`, disabled: page === total - 1 },
                 ],
             });
+            rows.push({ type: 1, components: [{ type: 2, style: 2, label: '☰ Danh sách cả kho (lướt không phải chờ)', custom_id: 'l' }] });
             // Components V2 không cho dùng trường content: tiêu đề là một Text Display (type 10).
+            // Tổng: tiêu đề 1 + 5 hàng sticker 30 + hàng điều hướng 6 + hàng "Danh sách" 2 = 39/40.
             const title = { type: 10, content: `**Capoo ${pack.id}** · trang ${page + 1}/${total} · bấm một con để gửi` };
             const components = [title, ...rows];
             const key = `${pack.id}:${page}`;
@@ -173,6 +175,43 @@ function buildPages() {
             pageReplyJson.set(key, JSON.stringify({ type: 4, data: { flags: IS_COMPONENTS_V2 | 64, components } }));
         }
     });
+    buildListPage();
+}
+
+// ---------------------------------------------------------------------------------------
+// Chế độ danh sách: lật trang lưới nào cũng phải đi một vòng tới máy chủ Discord (~0,9 s từ
+// Việt Nam), vì nút bấm không giữ được trang trên máy người dùng. Menu thả xuống thì khác:
+// cả 25 lựa chọn của nó nằm sẵn trong tin nhắn trên máy, mở ra và cuộn là tức thì. 6 menu
+// (mỗi gói 2) chứa đủ 141 con trong MỘT tin nhắn, nên lướt cả kho không tốn vòng mạng nào;
+// chỉ lúc chọn một con để gửi mới cần tới Discord. Chọn xong, bot trả lại đúng trang này
+// (type 7) để menu bỏ chọn, nhờ vậy chọn lại đúng con vừa gửi vẫn được.
+// ---------------------------------------------------------------------------------------
+let listPage = null;
+let listUpdateJson = null;
+
+function buildListPage() {
+    const rows = [];
+    for (const pack of packs) {
+        for (let start = 0; start < pack.items.length; start += 25) {
+            const part = pack.items.slice(start, start + 25);
+            rows.push({
+                type: 1,
+                components: [{
+                    type: 3,
+                    custom_id: `L:${pack.id}:${start / 25}`,
+                    placeholder: `${pack.id} · con ${start + 1}–${start + part.length}`,
+                    options: part.map(st => ({ label: label(st.key), value: st.key, ...(st.emoji ? { emoji: st.emoji } : {}) })),
+                }],
+            });
+        }
+    }
+    const components = [
+        { type: 10, content: '**Capoo · cả kho** · mở một ô để lướt (không phải chờ mạng), chọn một con là gửi' },
+        ...rows,
+        { type: 1, components: [{ type: 2, style: 2, label: '▦ Về dạng lưới', custom_id: `k:${START.split(':')[0]}` }] },
+    ];
+    listPage = { flags: IS_COMPONENTS_V2, components: components.map(raw) };
+    listUpdateJson = JSON.stringify({ type: 7, data: { flags: IS_COMPONENTS_V2, components } });
 }
 buildPages();
 
@@ -409,6 +448,10 @@ async function onCapoo(interaction) {
 async function onButton(interaction) {
     const tHandler = Date.now();
     const id = interaction.customId;
+    if (id === 'l') {
+        await interaction.update(listPage);
+        return note(interaction, 'mở danh sách', tHandler, Date.now());
+    }
     if (id.startsWith('s:')) {
         const st = gifs[id.slice(2)];
         if (!st) return interaction.deferUpdate(); // nút cũ của một con đã bị xoá khỏi kho
@@ -440,10 +483,21 @@ async function onButton(interaction) {
     note(interaction, kind === 'k' ? 'đổi gói' : 'lật trang', tHandler, Date.now());
 }
 
+async function onListSelect(interaction) {
+    const st = gifs[interaction.values[0]];
+    // Trả lại đúng trang danh sách để menu bỏ chọn, song song với việc gửi sticker.
+    const [, sent] = await Promise.allSettled([interaction.update(listPage), st ? sendAs(interaction, st) : null]);
+    if (sent.status === 'rejected') {
+        console.error(sent.reason);
+        await interaction.followUp({ files: [await fileOf(st)] });
+    }
+}
+
 client.on('interactionCreate', async interaction => {
     try {
         if (interaction.isAutocomplete()) return await onAutocomplete(interaction);
         if (interaction.isButton()) return await onButton(interaction);
+        if (interaction.isStringSelectMenu()) return await onListSelect(interaction);
         if (interaction.isChatInputCommand() && interaction.commandName === 'capoo') return await onCapoo(interaction);
     } catch (error) {
         if (!IGNORABLE.has(error.code)) console.error(error);
@@ -603,8 +657,20 @@ async function handleHttpInteraction(i, res, tIn) {
         return json(res, JSON.stringify({ type: 8, data: { choices } }));
     }
 
+    if (i.type === 3 && i.data.component_type === 3) { // chọn một con trong chế độ danh sách
+        json(res, listUpdateJson); // trả lại trang để menu bỏ chọn
+        noteHttp(i, 'chọn trong danh sách', tIn);
+        const st = gifs[i.data.values?.[0]];
+        if (st) await sendStickerFromRaw(i, st);
+        return;
+    }
+
     if (i.type === 3) { // bấm nút trong ngăn kéo
         const id = i.data.custom_id;
+        if (id === 'l') {
+            json(res, listUpdateJson);
+            return noteHttp(i, 'mở danh sách', tIn);
+        }
         if (id.startsWith('s:')) {
             json(res, '{"type":6}'); // xác nhận mà không đụng tới bảng: ngăn kéo vẫn mở
             noteHttp(i, 'sticker', tIn);
@@ -681,4 +747,4 @@ if (require.main === module) {
 }
 
 // Cho script kiểm thử gọi thẳng các hàm mà không đăng nhập Discord.
-module.exports = { gifs, packs, pages, pageUpdateJson, pageReplyJson, START, buildPages, syncAppEmojis, emojiState, onButton, onCapoo, onAutocomplete, sendViaWebhook, who, client, status, startHttp, setVerifyKey, httpState };
+module.exports = { gifs, packs, pages, pageUpdateJson, pageReplyJson, getList: () => ({ listPage, listUpdateJson }), onListSelect, START, buildPages, syncAppEmojis, emojiState, onButton, onCapoo, onAutocomplete, sendViaWebhook, who, client, status, startHttp, setVerifyKey, httpState };
