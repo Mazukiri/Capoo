@@ -22,7 +22,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 // Đổi chuỗi này mỗi lần sửa code: /status trả nó về để biết Koyeb đã chạy bản mới chưa.
-const BUILD = 'luoi-cuon-2';
+const BUILD = 'luoi-cuon-3';
 
 // discord.js 14.11 (ghim vì lỗi IPv6) ra đời trước "tên hiển thị" của Discord nên bỏ qua
 // trường global_name. Không có nó, người chưa đặt biệt danh trong server bị webhook gửi
@@ -243,8 +243,12 @@ function status() {
 function startHttp(port = process.env.PORT || 10000) {
     return http.createServer((req, res) => {
         if (req.method === 'POST' && req.url === '/interactions') return onHttpInteraction(req, res);
-        if (req.method === 'POST' && req.url === '/activity/send') return onActivitySend(req, res);
-        if (req.method === 'GET' && /^\/activity(\/|\?|$)/.test(req.url)) return onActivityGet(req, res);
+        // Activity: trong Discord, proxy <app id>.discordsays.com trỏ thẳng vào GỐC máy chủ này
+        // (Developer Portal chỉ nhận tên miền trần cho root mapping), nên trang nằm ở "/?frame_id=…"
+        // và tài nguyên ở /stickers.json, /img/…, /send. Mở thẳng thì dùng /activity/… cho khỏi đụng
+        // health check ở "/".
+        if (req.method === 'POST' && (req.url === '/activity/send' || req.url === '/send')) return onActivitySend(req, res);
+        if (req.method === 'GET' && (/^\/activity(\/|\?|$)/.test(req.url) || /^\/(stickers\.json|img\/)/.test(req.url) || /^\/\?(.*&)?frame_id=/.test(req.url))) return onActivityGet(req, res);
         // /status cho biết bản đang chạy, số gói, tiến độ app emoji, đã vào Discord chưa,
         // để kiểm sau khi deploy mà không cần mở log trên Koyeb.
         if (req.url === '/status') {
@@ -746,11 +750,12 @@ async function syncInteractionsEndpoint() {
 // Activity: lưới cuộn kiểu Instagram/Zalo chạy NGAY TRÊN MÁY người dùng (một trang web nhỏ
 // Discord mở bên trong app, activity/index.html). Đổi gói, cuộn, xem ảnh đều không cần tới
 // máy chủ; ảnh có hạn cache 1 năm nên mở lần sau không tải lại. Chỉ lúc chạm một con mới gọi
-// POST /activity/send. Trong Discord, trang được proxy qua <app id>.discordsays.com với URL
-// mapping "/" → <máy chủ này>/activity.
-// Bật bằng CAPOO_ACTIVITY=1: khi đó /capoo (để trống tên) mở thẳng Activity (type 12).
+// POST /send. Trong Discord, trang được proxy qua <app id>.discordsays.com với URL mapping
+// "/" → mass-anallise-rb7-a2cb58b1.koyeb.app (tên miền trần; Developer Portal không nhận đường dẫn).
+// Bật mặc định (CAPOO_ACTIVITY=0 để tắt): /capoo để trống tên mở thẳng Activity (type 12).
+// Activity được bật trong Developer Portal ngày 03/12/2026 (Activities + URL mapping + iOS/Android).
 // ---------------------------------------------------------------------------------------
-const ACTIVITY = (process.env.CAPOO_ACTIVITY ?? '0') === '1';
+const ACTIVITY = (process.env.CAPOO_ACTIVITY ?? '1') === '1';
 const ACTIVITY_HTML = fs.readFileSync(path.join(__dirname, 'activity', 'index.html'), 'utf8');
 let activityHtml = ACTIVITY_HTML;
 let appIdKnown = null;
@@ -787,16 +792,17 @@ buildActivityData();
 renderActivityHtml();
 
 function onActivityGet(req, res) {
-    const { pathname } = new URL(req.url, 'http://local');
-    if (pathname === '/activity' || pathname === '/activity/') {
+    // "/activity/x" (mở thẳng) và "/x" (qua proxy của Discord) là cùng một tài nguyên.
+    const pathname = new URL(req.url, 'http://local').pathname.replace(/^\/activity(?=\/|$)/, '') || '/';
+    if (pathname === '/') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
         return res.end(activityHtml);
     }
-    if (pathname === '/activity/stickers.json') {
+    if (pathname === '/stickers.json') {
         res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-cache' });
         return res.end(stickersJson);
     }
-    const file = pathname.startsWith('/activity/img/') && imgFiles.get(decodeURIComponent(pathname.slice('/activity/img/'.length)));
+    const file = pathname.startsWith('/img/') && imgFiles.get(decodeURIComponent(pathname.slice('/img/'.length)));
     if (!file) {
         res.writeHead(404);
         return res.end();
