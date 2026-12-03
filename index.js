@@ -21,7 +21,7 @@ const fs = require('fs');
 const path = require('path');
 
 // Đổi chuỗi này mỗi lần sửa code: /status trả nó về để biết Koyeb đã chạy bản mới chưa.
-const BUILD = 'ngan-keo-1';
+const BUILD = 'ngan-keo-2';
 
 // discord.js 14.11 (ghim vì lỗi IPv6) ra đời trước "tên hiển thị" của Discord nên bỏ qua
 // trường global_name. Không có nó, người chưa đặt biệt danh trong server bị webhook gửi
@@ -176,6 +176,8 @@ function status() {
         guilds: client.guilds?.cache?.size ?? null,
         rssMB: Math.round(process.memoryUsage().rss / 1048576),
         uptimeSeconds: Math.round(process.uptime()),
+        wsPing: client.ws?.ping ?? null,
+        timings,
     };
 }
 
@@ -203,6 +205,33 @@ const client = new Client({
     // ĐỪNG hạ cache member: message.member của discord.js 14.11 đọc từ cache, hạ về 0
     // là mất biệt danh trong server.
     makeCache: Options.cacheWithLimits({ ...Options.DefaultMakeCacheSettings, MessageManager: 0 }),
+});
+
+// ---------------------------------------------------------------------------------------
+// Đo từng cú bấm để biết chậm ở đâu. Giờ Discord tạo tương tác nằm sẵn trong id (snowflake);
+// so với lúc bot nhận gói tin thô, lúc handler chạy và lúc trả lời xong là tách được:
+// Discord→bot, discord.js xử lý, bot→Discord. Xem ở /status (40 lần gần nhất).
+// ---------------------------------------------------------------------------------------
+const createdAt = id => Number((BigInt(id) >> 22n) + 1420070400000n);
+const rawSeen = new Map(); // id tương tác → lúc nhận gói thô
+const timings = [];
+
+function note(interaction, kind, tHandler, tDone, extra = {}) {
+    if (!/^\d+$/.test(interaction.id ?? '')) return; // đo đạc không bao giờ được làm hỏng việc chính
+    const created = createdAt(interaction.id);
+    const raw = rawSeen.get(interaction.id) ?? tHandler;
+    rawSeen.delete(interaction.id);
+    timings.push({
+        kind, at: new Date(created).toISOString().slice(11, 23),
+        discordToBot: raw - created, djs: tHandler - raw, reply: tDone - tHandler, ...extra,
+    });
+    if (timings.length > 40) timings.shift();
+}
+
+client.on('raw', packet => {
+    if (packet.t !== 'INTERACTION_CREATE') return;
+    if (rawSeen.size > 200) rawSeen.clear();
+    rawSeen.set(packet.d.id, Date.now());
 });
 
 // 'debug' đổ mọi packet gateway (kể cả heartbeat) ra stdout mỗi giây; ghi stdout là
@@ -356,12 +385,18 @@ async function onCapoo(interaction) {
 }
 
 async function onButton(interaction) {
+    const tHandler = Date.now();
     const id = interaction.customId;
     if (id.startsWith('s:')) {
         const st = gifs[id.slice(2)];
         if (!st) return interaction.deferUpdate(); // nút cũ của một con đã bị xoá khỏi kho
         // deferUpdate xác nhận mà không đụng tới bảng, nên ngăn kéo vẫn mở để bấm tiếp.
-        const [ack, sent] = await Promise.allSettled([interaction.deferUpdate(), sendAs(interaction, st)]);
+        let tAck = 0;
+        const [ack, sent] = await Promise.allSettled([
+            interaction.deferUpdate().then(r => { tAck = Date.now(); return r; }),
+            sendAs(interaction, st),
+        ]);
+        note(interaction, 'sticker', tHandler, Date.now(), { ack: tAck ? tAck - tHandler : null });
         if (ack.status === 'rejected') throw ack.reason;
         if (sent.status === 'rejected') {
             console.error(sent.reason);
@@ -372,7 +407,8 @@ async function onButton(interaction) {
     // Lật trang / đổi gói: update() vừa xác nhận vừa sửa bảng trong một lần gọi.
     const [kind, packId, n] = id.split(':');
     const page = pages.get(`${packId}:${kind === 'k' ? 0 : Number(n)}`) ?? pages.get(START);
-    return interaction.update(page);
+    await interaction.update(page);
+    note(interaction, kind === 'k' ? 'đổi gói' : 'lật trang', tHandler, Date.now());
 }
 
 client.on('interactionCreate', async interaction => {
